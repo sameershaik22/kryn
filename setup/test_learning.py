@@ -668,6 +668,62 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(learning._champion(self.state),learning.BASELINE)
         self.assertEqual(learning.read(base/'last-decision.json')['decision'],'rollback')
 
+    def test_interrupted_trial_is_not_finalized_and_resume_retries_same_case(self):
+        base = learning.root(self.state)
+        candidate = self.candidate()
+        case = dict(family="collections", repeat=0, arm="baseline", split="selection")
+        candidate.update(
+            champion=learning.BASELINE,
+            profile_sha256=learning.digest({}),
+            rows=[],
+            plan={"trials": [case]},
+        )
+        learning.put(base / "queue.json", [candidate])
+        interrupted = {
+            **case, "passed": False, "native_completed": False,
+            "conditions_verified": False, "reason": "foreground_yield",
+        }
+        completed = {
+            **case, "passed": True, "native_completed": True,
+            "conditions_verified": True, "reason": "completed",
+        }
+        run_case = MagicMock(side_effect=[interrupted, completed])
+        with patch.dict(learning.POLICY, idle_seconds=0), \\
+             patch.object(learning, "power_ready", return_value=True), \\
+             patch.object(learning, "run_case", run_case):
+            learning.worker(self.state, {}, turn=MagicMock())
+            queued = learning.read(base / "queue.json")
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["rows"], [])
+            self.assertEqual(queued[0]["interrupted_trials"], [{**case, "reason": "foreground_yield"}])
+
+            with patch.object(learning, "decide", return_value=("reject", "synthetic_test")):
+                learning.worker(self.state, {}, turn=MagicMock())
+
+        self.assertEqual(run_case.call_count, 2)
+        self.assertEqual(run_case.call_args_list[0].args[2], case)
+        self.assertEqual(run_case.call_args_list[1].args[2], case)
+        self.assertEqual(learning.read(base / "queue.json"), [])
+
+    def test_stale_monitor_probe_is_cleared_for_a_future_fresh_probe(self):
+        candidate = self.candidate()
+        learning.promote(self.state, candidate, self.rows())
+        base = learning.root(self.state)
+        learning.put(base / "monitor.json", {
+            "revision": candidate["revision"],
+            "previous": learning.BASELINE,
+            "profile_sha256": "stale-profile-digest",
+            "observations": ["d" * 64, "e" * 64],
+            "rows": [],
+        })
+        adapter = MagicMock()
+
+        learning.monitor_champion(self.state, {"changed": True}, adapter)
+
+        self.assertIsNone(learning.read(base / "monitor.json"))
+        self.assertEqual(learning.read(base / "last-decision.json")["reason"], "monitor_conditions_changed")
+        adapter.assert_not_called()
+
     def test_monitor_ignores_failures_without_explicit_matching_workflow_scope(self):
         candidate=self.candidate(); learning.promote(self.state,candidate,self.rows())
         folder=learning.state._directory(learning.root(self.state)/'events')
