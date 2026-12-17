@@ -688,9 +688,7 @@ class LearningTests(unittest.TestCase):
             "conditions_verified": True, "reason": "completed",
         }
         run_case = MagicMock(side_effect=[interrupted, completed])
-        with patch.dict(learning.POLICY, idle_seconds=0), \\
-             patch.object(learning, "power_ready", return_value=True), \\
-             patch.object(learning, "run_case", run_case):
+        with patch.dict(learning.POLICY, idle_seconds=0), patch.object(learning, "power_ready", return_value=True), patch.object(learning, "run_case", run_case):
             learning.worker(self.state, {}, turn=MagicMock())
             queued = learning.read(base / "queue.json")
             self.assertEqual(len(queued), 1)
