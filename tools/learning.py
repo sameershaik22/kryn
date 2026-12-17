@@ -951,6 +951,10 @@ def monitor_champion(directory, config, turn):
         put(base / "monitor.json", probe)
     if probe["revision"] != champion["revision"] or probe["profile_sha256"] != digest(config):
         record_decision(directory, champion["revision"], "defer", "monitor_conditions_changed")
+        # Do not leave an obsolete probe blocking every future monitor run.
+        # Its observations remain unconsumed, so a fresh probe can be created
+        # for the current champion and configuration on the next worker run.
+        put(base / "monitor.json", None)
         return
     plan = [{"family": "collections", "repeat": n, "arm": arm, "split": "monitor"}
             for n in range(2) for arm in (("previous", "current") if n == 0 else ("current", "previous"))]
@@ -1057,9 +1061,25 @@ def worker(directory, config, *, turn=native_turn):
                             candidate["holdout_started"] = True; put(base / "queue.json", queue)
                     champion = candidate["champion"] if case["arm"] == "baseline" else {k: candidate[k] for k in ("revision", "instructions")}
                     row = run_case(directory, config, case, champion, min(POLICY["trial_seconds"], remaining), turn)
+                    if row.get("reason") in {
+                        "foreground_yield", "timeout", "resource_guard",
+                        "disk_budget", "output_budget",
+                    }:
+                        # An interrupted probe is an attempt, not a completed
+                        # comparison row. Keep bounded diagnostic metadata, leave
+                        # the trial cursor unchanged, and retry this same case
+                        # when the worker resumes.
+                        attempts = candidate.setdefault("interrupted_trials", [])
+                        attempts.append({**case, "reason": row["reason"]})
+                        candidate["interrupted_trials"] = attempts[-POLICY["metadata_records"]:]
+                        put(base / "queue.json", queue)
+                        record_decision(
+                            directory, candidate["revision"], "defer", "trial_interrupted",
+                            completed_trials=len(candidate["rows"]),
+                            interrupted_reason=row["reason"],
+                        )
+                        return
                     candidate["rows"].append(row); put(base / "queue.json", queue)
-                    if row.get("reason") == "foreground_yield":
-                        record_decision(directory, candidate["revision"], "defer", "foreground_yield", completed_trials=len(candidate["rows"])); return
                 decision, reason = decide(candidate["rows"], protected_complete=True)
                 if decision == "accept": promote(directory, candidate, candidate["rows"])
                 else: record_decision(directory, candidate["revision"], decision, reason, rows_sha256=digest(candidate["rows"]))
